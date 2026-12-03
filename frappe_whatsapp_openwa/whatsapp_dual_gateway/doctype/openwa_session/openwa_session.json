@@ -132,12 +132,6 @@
    "read_only": 1
   },
   {
-   "default": "0",
-   "fieldname": "skip_auto_heal",
-   "fieldtype": "Check",
-   "label": "Skip Auto-Heal"
-  },
-  {
    "fieldname": "section_break_2",
    "fieldtype": "Section Break",
    "label": "QR Code",
