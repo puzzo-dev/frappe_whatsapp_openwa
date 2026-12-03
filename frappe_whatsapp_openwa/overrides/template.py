@@ -10,6 +10,12 @@ def send_template_message(account, to, template_name, body_param=None, provider=
 	"""
 	frappe.has_permission("WhatsApp Message", "create", throw=True)
 
+	# The account is client-supplied: authorise it as an object, not just the
+	# doctype-wide create right (OWA-03).
+	from frappe_whatsapp_openwa.utils.authz import assert_can_send_from_account
+
+	assert_can_send_from_account(account)
+
 	from frappe_whatsapp_openwa.routing.router import route_send_text
 	from frappe_whatsapp_openwa.translators.template_flattener import (
 		extract_params_from_body_param,
@@ -17,7 +23,8 @@ def send_template_message(account, to, template_name, body_param=None, provider=
 	)
 	from frappe_whatsapp_openwa.routing.resolver import resolve_provider
 
-	resolved_provider, session_name = resolve_provider(account, provider)
+	template_strategy = frappe.db.get_value("WhatsApp Templates", template_name, "custom_session_strategy") or None
+	resolved_provider, session_name = resolve_provider(account, provider, template_strategy)
 
 	if resolved_provider == "meta":
 		# Let the doctype lifecycle handle Meta template sends.
@@ -49,6 +56,7 @@ def send_template_message(account, to, template_name, body_param=None, provider=
 		to=to,
 		body=text,
 		requested_provider=provider,
+		session_strategy=template_strategy,
 	)
 	if not result.success:
 		frappe.throw(

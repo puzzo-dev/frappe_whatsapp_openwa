@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+from datetime import datetime
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -17,7 +18,7 @@ def _sign(body: bytes, secret: str = "test-secret") -> str:
 	return hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
 
 
-def _payload_bytes(event: str = "message", session_id: str = "sess-001", **extra) -> bytes:
+def _payload_bytes(event: str = "message.received", session_id: str = "sess-001", **extra) -> bytes:
 	data = {"event": event, "sessionId": session_id, **extra}
 	return json.dumps(data).encode()
 
@@ -33,9 +34,11 @@ def _make_frappe_mock(secret: str = "test-secret") -> MagicMock:
 	pipe = MagicMock()
 	pipe.execute.return_value = (1, 60)   # count=1, ttl=60
 	cache.pipeline.return_value = pipe
-	cache.get.return_value = None
+	cache.get_value.return_value = None
 	cache.exists.return_value = False
-	m.cache.return_value = cache
+	# make_key prefixes db_name in production; identity here keeps assertions readable.
+	cache.make_key = lambda key, **kw: key
+	m.cache = cache
 
 	m.parse_json.side_effect = json.loads
 	m.as_json.side_effect = json.dumps
@@ -66,15 +69,44 @@ class TestParseAndVerify(unittest.TestCase):
 		frappe_mock.request = MagicMock()
 		frappe_mock.request.get_data.return_value = body
 		frappe_mock.request.headers = {"X-OpenWA-Signature": signature}
-		with patch("frappe_whatsapp_openwa.api.webhook.frappe", frappe_mock):
+		# The secret belongs to the session now, not the gateway.
+		with patch("frappe_whatsapp_openwa.api.webhook.frappe", frappe_mock), \
+			patch("frappe_whatsapp_openwa.api.webhook._session_secret", return_value=secret):
 			from frappe_whatsapp_openwa.api.webhook import _parse_and_verify
 			return _parse_and_verify(frappe_mock.get_single.return_value), frappe_mock
 
+	def test_session_without_a_secret_is_refused(self):
+		"""Fails closed: an unverifiable delivery is not accepted on trust."""
+		body = _payload_bytes("session.status")
+		frappe_mock = _make_frappe_mock()
+		frappe_mock.request = MagicMock()
+		frappe_mock.request.get_data.return_value = body
+		frappe_mock.request.headers = {"X-OpenWA-Signature": _sign(body)}
+		with patch("frappe_whatsapp_openwa.api.webhook.frappe", frappe_mock), \
+			patch("frappe_whatsapp_openwa.api.webhook._session_secret", return_value=""):
+			from frappe_whatsapp_openwa.api.webhook import _parse_and_verify
+			with self.assertRaises(Exception):
+				_parse_and_verify(frappe_mock.get_single.return_value)
+
+	def test_another_sessions_secret_does_not_verify(self):
+		"""One leaked secret must not authenticate a different session."""
+		body = _payload_bytes("session.status")
+		signed_with_other = _sign(body, secret="a-different-sessions-secret")
+		with self.assertRaises(Exception):
+			self._call(body, signed_with_other, secret="this-sessions-secret")
+
 	def test_valid_signature_returns_parsed_payload(self):
-		body = _payload_bytes("session.connected")
+		body = _payload_bytes("session.authenticated")
 		sig = _sign(body)
 		result, _ = self._call(body, sig)
-		self.assertEqual(result["event"], "session.connected")
+		self.assertEqual(result["event"], "session.authenticated")
+
+	def test_sha256_prefixed_signature_accepted(self):
+		"""The gateway sends X-OpenWA-Signature: sha256=<hex> — the prefix must be stripped."""
+		body = _payload_bytes("session.status")
+		sig = f"sha256={_sign(body)}"
+		result, _ = self._call(body, sig)
+		self.assertEqual(result["event"], "session.status")
 
 	def test_missing_secret_throws(self):
 		body = _payload_bytes()
@@ -106,7 +138,7 @@ class TestParseAndVerify(unittest.TestCase):
 class TestCheckRateLimit(unittest.TestCase):
 	def _run(self, count: int, ttl: int, session_id: str = "sess-001"):
 		frappe_mock = _make_frappe_mock()
-		pipe = frappe_mock.cache.return_value.pipeline.return_value
+		pipe = frappe_mock.cache.pipeline.return_value
 		pipe.execute.return_value = (count, ttl)
 		with patch("frappe_whatsapp_openwa.api.webhook.frappe", frappe_mock):
 			from frappe_whatsapp_openwa.api.webhook import _check_rate_limit
@@ -118,7 +150,7 @@ class TestCheckRateLimit(unittest.TestCase):
 
 	def test_over_limit_raises(self):
 		frappe_mock = _make_frappe_mock()
-		pipe = frappe_mock.cache.return_value.pipeline.return_value
+		pipe = frappe_mock.cache.pipeline.return_value
 		pipe.execute.return_value = (201, 45)
 		with patch("frappe_whatsapp_openwa.api.webhook.frappe", frappe_mock):
 			from frappe_whatsapp_openwa.api.webhook import _check_rate_limit
@@ -128,18 +160,18 @@ class TestCheckRateLimit(unittest.TestCase):
 	def test_no_ttl_sets_expire(self):
 		"""When key has no TTL (ttl == -1), expire() must be called."""
 		m = self._run(count=1, ttl=-1)
-		m.cache.return_value.expire.assert_called_once()
+		m.cache.expire.assert_called_once()
 
 	def test_positive_ttl_does_not_set_expire(self):
 		m = self._run(count=1, ttl=55)
-		m.cache.return_value.expire.assert_not_called()
+		m.cache.expire.assert_not_called()
 
 	def test_empty_session_id_skips_pipeline(self):
 		frappe_mock = _make_frappe_mock()
 		with patch("frappe_whatsapp_openwa.api.webhook.frappe", frappe_mock):
 			from frappe_whatsapp_openwa.api.webhook import _check_rate_limit
 			_check_rate_limit("")  # must not raise
-		frappe_mock.cache.return_value.pipeline.assert_not_called()
+		frappe_mock.cache.pipeline.assert_not_called()
 
 
 # ─── Content-type → extension ────────────────────────────────────────────────
@@ -165,12 +197,14 @@ class TestExtFromContentType(unittest.TestCase):
 class TestHandleAck(unittest.TestCase):
 	def test_read_ack_updates_status(self):
 		frappe_mock = _make_frappe_mock()
-		frappe_mock.db.get_value.return_value = "WA-MSG-001"
+		# _handle_ack now fetches the current status too, so it can refuse an ack
+		# that would move the message backwards (see test_ack_ordering.py).
+		frappe_mock.db.get_value.return_value = {"name": "WA-MSG-001", "status": "Sent"}
 		log = MagicMock()
 		payload = {
 			"event": "message.ack",
 			"sessionId": "sess-001",
-			"data": {"id": {"id": "wamid.abc"}, "ack": 3},
+			"data": {"id": "msg-uuid", "messageId": "wamid.abc", "status": "read", "ack": 3},
 		}
 		with patch("frappe_whatsapp_openwa.api.webhook.frappe", frappe_mock):
 			from frappe_whatsapp_openwa.api.webhook import _handle_ack
@@ -183,7 +217,10 @@ class TestHandleAck(unittest.TestCase):
 		frappe_mock = _make_frappe_mock()
 		frappe_mock.db.get_value.return_value = None
 		log = MagicMock()
-		payload = {"event": "message.ack", "data": {"id": {"id": "nope"}, "ack": 1}}
+		payload = {
+			"event": "message.ack",
+			"data": {"id": "msg-uuid", "messageId": "nope", "status": "sent", "ack": 1},
+		}
 		with patch("frappe_whatsapp_openwa.api.webhook.frappe", frappe_mock):
 			from frappe_whatsapp_openwa.api.webhook import _handle_ack
 			_handle_ack(payload, log)
@@ -196,7 +233,7 @@ class TestIdempotency(unittest.TestCase):
 	def test_claim_returns_false_when_key_exists(self):
 		"""SET NX returns None when the key already exists — claim_event returns False."""
 		frappe_mock = _make_frappe_mock()
-		frappe_mock.cache.return_value.set.return_value = None  # key already present
+		frappe_mock.cache.set.return_value = None  # key already present
 		with patch("frappe_whatsapp_openwa.utils.idempotency.frappe", frappe_mock):
 			from frappe_whatsapp_openwa.utils.idempotency import claim_event
 			self.assertFalse(claim_event("message", "wamid.abc"))
@@ -204,7 +241,7 @@ class TestIdempotency(unittest.TestCase):
 	def test_claim_returns_true_for_new_key(self):
 		"""SET NX returns True when the key was freshly inserted."""
 		frappe_mock = _make_frappe_mock()
-		frappe_mock.cache.return_value.set.return_value = True  # key was set
+		frappe_mock.cache.set.return_value = True  # key was set
 		with patch("frappe_whatsapp_openwa.utils.idempotency.frappe", frappe_mock):
 			from frappe_whatsapp_openwa.utils.idempotency import claim_event
 			self.assertTrue(claim_event("message", "wamid.new"))
@@ -215,19 +252,84 @@ class TestIdempotency(unittest.TestCase):
 		with patch("frappe_whatsapp_openwa.utils.idempotency.frappe", frappe_mock):
 			from frappe_whatsapp_openwa.utils.idempotency import claim_event
 			self.assertTrue(claim_event("message", ""))
-		frappe_mock.cache.return_value.set.assert_not_called()
+		frappe_mock.cache.set.assert_not_called()
 
 	def test_claim_uses_set_nx_with_ttl(self):
-		"""claim_event must call cache().set(key, '1', nx=True, ex=TTL) — single atomic call."""
+		"""claim_event must call cache.set(key, '1', nx=True, ex=TTL) — single atomic call."""
 		frappe_mock = _make_frappe_mock()
-		frappe_mock.cache.return_value.set.return_value = True
+		frappe_mock.cache.set.return_value = True
 		with patch("frappe_whatsapp_openwa.utils.idempotency.frappe", frappe_mock):
 			from frappe_whatsapp_openwa.utils.idempotency import claim_event
 			claim_event("message", "wamid.x")
-		frappe_mock.cache.return_value.set.assert_called_once_with(
+		frappe_mock.cache.set.assert_called_once_with(
 			"openwa:webhook:dedup:message:wamid.x", "1", nx=True, ex=86400
 		)
 
 
 if __name__ == "__main__":
 	unittest.main()
+
+
+# ─── Replay and re-delivery ──────────────────────────────────────────────────
+
+class TestFreshness(unittest.TestCase):
+	"""The signed body carries an ISO-8601 dispatch time, so a captured request
+	expires instead of staying valid forever."""
+
+	def _stale(self, timestamp, window=900, now="2026-09-08 12:00:00"):
+		frappe_mock = MagicMock()
+		frappe_mock.utils.get_datetime = lambda v: datetime.fromisoformat(str(v).replace("Z", ""))
+		frappe_mock.utils.now_datetime.return_value = datetime.fromisoformat(now)
+		with patch("frappe_whatsapp_openwa.api.webhook.frappe", frappe_mock), \
+			patch("frappe_whatsapp_openwa.api.webhook.limit", return_value=window):
+			from frappe_whatsapp_openwa.api.webhook import _is_stale
+			return _is_stale(timestamp)
+
+	def test_recent_delivery_is_fresh(self):
+		self.assertFalse(self._stale("2026-09-08 11:58:00"))
+
+	def test_old_delivery_is_stale(self):
+		"""A request captured yesterday must not still work today."""
+		self.assertTrue(self._stale("2026-09-07 12:00:00"))
+
+	def test_boundary_is_inclusive_of_the_window(self):
+		self.assertFalse(self._stale("2026-09-08 11:45:00"))
+
+	def test_clock_skew_ahead_is_not_stale(self):
+		"""A gateway running slightly fast must not have its traffic rejected."""
+		self.assertFalse(self._stale("2026-09-08 12:05:00"))
+
+	def test_missing_timestamp_is_not_stale(self):
+		"""An older gateway sends none; the signature still guards the delivery."""
+		self.assertFalse(self._stale(None))
+		self.assertFalse(self._stale(""))
+
+	def test_unparseable_timestamp_is_not_stale(self):
+		self.assertFalse(self._stale("not a date"))
+
+
+class TestReleaseEvent(unittest.TestCase):
+	"""A claim is taken before the work, so a failure has to give it back."""
+
+	def test_release_deletes_the_claim(self):
+		frappe_mock = MagicMock()
+		frappe_mock.cache.make_key = lambda k, **kw: k
+		with patch("frappe_whatsapp_openwa.utils.idempotency.frappe", frappe_mock):
+			from frappe_whatsapp_openwa.utils.idempotency import release_event
+			release_event("delivery", "idem-1")
+		frappe_mock.cache.delete_value.assert_called_once()
+
+	def test_blank_key_is_a_no_op(self):
+		frappe_mock = MagicMock()
+		with patch("frappe_whatsapp_openwa.utils.idempotency.frappe", frappe_mock):
+			from frappe_whatsapp_openwa.utils.idempotency import release_event
+			release_event("delivery", "")
+		frappe_mock.cache.delete_value.assert_not_called()
+
+	def test_cache_failure_never_breaks_the_caller(self):
+		frappe_mock = MagicMock()
+		frappe_mock.cache.make_key = lambda k, **kw: k
+		frappe_mock.cache.delete_value.side_effect = Exception("redis down")
+		with patch("frappe_whatsapp_openwa.utils.idempotency.frappe", frappe_mock):
+			from frappe_whatsapp_openwa.utils.idempotency import release_event
+			release_event("delivery", "idem-1")  # must not raise

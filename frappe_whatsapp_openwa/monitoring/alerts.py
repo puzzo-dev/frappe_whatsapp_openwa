@@ -1,11 +1,10 @@
-"""Session alert monitoring — disabled.
+"""Session alert helpers — intentionally a no-op.
 
-Previously sent Frappe Notifications every 5 minutes when sessions needed
-attention. This caused notification spam. Session status is now monitored
-via the workspace dashboard and Error Log entries only.
+The extension app does NOT auto-create or auto-send Frappe Notifications.
+Users who want email/SMS alerts for session state changes should create
+their own Frappe Notification records linked to the OpenWA Session doctype.
+
+The `requires_human_attention` field on OpenWA Session remains available
+for list views, standard filters, and custom notifications that the user
+chooses to set up.
 """
-
-
-def check_session_alerts():
-	"""No-op stub — kept so any stale scheduler entry doesn't raise."""
-	pass

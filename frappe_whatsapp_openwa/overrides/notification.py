@@ -70,11 +70,24 @@ class WhatsAppNotificationDualGateway(_UpstreamNotification):
             super().notify(data, doc_data)
             return
 
-        self._check_meta_rate_limit(account_name)
-
+        # No Meta rate check before routing — same defect as the message
+        # controller had: an OpenWA-bound notification spent a slot in Meta's
+        # window, and a Meta-bound one spent two, because each branch below
+        # checks again.
+        #
+        # Nor an account authorisation check. The account here is not
+        # client-supplied: it comes from the alert's own configuration, or from
+        # the reference document's company, and the alert fires for whichever
+        # user happened to touch that document — a portal user submitting a
+        # form, say. Requiring *them* to be able to send as the account would
+        # break the automation. The boundary is who may configure a WhatsApp
+        # Notification, which its own permissions govern.
         try:
             from frappe_whatsapp_openwa.routing.resolver import resolve_provider
-            provider, session_name = resolve_provider(account_name)
+            session_strategy = frappe.db.get_value(
+                "WhatsApp Templates", self.template, "custom_session_strategy"
+            ) or None
+            provider, session_name = resolve_provider(account_name, None, session_strategy)
         except Exception:
             frappe.log_error(
                 title="DualGateway Notification: resolver error — falling back to Meta",
@@ -94,25 +107,28 @@ class WhatsAppNotificationDualGateway(_UpstreamNotification):
         params = _extract_params(data)
 
         from frappe_whatsapp_openwa.translators.template_flattener import flatten_template
+        from frappe_whatsapp_openwa.overrides.whatsapp_message import _extract_button_labels
         template_doc = frappe.get_doc("WhatsApp Templates", self.template)
-        button_labels = _extract_button_labels(data)
         body = flatten_template(
             body=template_doc.template or "",
             parameters=params,
             header=template_doc.header or None,
             footer=template_doc.footer or None,
-            buttons=button_labels,
+            buttons=_extract_button_labels(template_doc) or None,
         )
 
         from frappe_whatsapp_openwa.routing.router import route_send_text
-        result = route_send_text(account_name=account_name, to=to, body=body)
+        result = route_send_text(
+            account_name=account_name, to=to, body=body,
+            session_strategy=session_strategy,
+        )
 
         if result.success:
             self._save_message_log(data, doc_data, account_name, result)
             self._apply_set_property(doc_data)
             if result.provider == "openwa" and session_name:
-                from frappe_whatsapp_openwa.overrides.whatsapp_message import _increment_session_counter
-                _increment_session_counter(session_name)
+                from frappe_whatsapp_openwa.utils.session_cap import count_slot
+                count_slot(session_name)
             self._save_notification_log(meta_data={"provider": result.provider, "message_id": result.message_id})
             frappe.msgprint("WhatsApp Message Triggered", indicator="green", alert=True)
         else:
@@ -169,7 +185,20 @@ class WhatsAppNotificationDualGateway(_UpstreamNotification):
             return None
 
     def _save_message_log(self, data: dict, doc_data, account_name: str, result) -> None:
-        """Create the WhatsApp Message record (mirrors upstream notify success block)."""
+        """Create the WhatsApp Message record (mirrors upstream notify success block).
+
+        Unless the send already created one. MetaAdapter dispatches through the
+        upstream WhatsApp Message controller, which inserts its own row, so a
+        notification that routed to Meta logged the same message twice — two
+        rows carrying one message_id, doubling every count and report built on
+        them. The OpenWA path inserts nothing itself, which is why this exists
+        at all.
+        """
+        if result.message_id and frappe.db.exists(
+            "WhatsApp Message", {"message_id": result.message_id}
+        ):
+            return
+
         dt = dn = None
         if doc_data:
             dt = doc_data.get("doctype") if isinstance(doc_data, dict) else getattr(doc_data, "doctype", None)
@@ -194,21 +223,70 @@ class WhatsAppNotificationDualGateway(_UpstreamNotification):
         frappe.get_doc(new_doc).save(ignore_permissions=True)
 
     def _apply_set_property(self, doc_data) -> None:
-        """Write set_property_after_alert to the reference doc (mirrors upstream)."""
+        """Write set_property_after_alert to the reference doc (mirrors upstream).
+
+        This deliberately keeps upstream's ignore_permissions: the field and the
+        value come from the alert's own configuration, which only an
+        administrator can edit, and the alert fires for whichever user happened
+        to touch the document — requiring that user to have write access would
+        break legitimate automation (a portal user submitting a form, say).
+
+        What it must not skip are the guards core applies around that write, and
+        the previous implementation skipped all of them by going straight to
+        frappe.db.set_value:
+
+          - a submitted document may only be changed on fields marked
+            allow_on_submit, otherwise the alert silently mutates submitted
+            records and bypasses submitted-document immutability;
+          - the save re-fires document events, which can re-enter this alert, so
+            core flags the document to stop the loop;
+          - going through doc.save() keeps validation, version history and the
+            "via ..." updater reference, which a raw set_value discards.
+        """
         if not (doc_data and self.set_property_after_alert and self.property_value):
             return
         dt = doc_data.get("doctype") if isinstance(doc_data, dict) else getattr(doc_data, "doctype", None)
         dn = doc_data.get("name") if isinstance(doc_data, dict) else getattr(doc_data, "name", None)
         if not (dt and dn):
             return
-        meta = frappe.get_meta(dt)
-        df = meta.get_field(self.set_property_after_alert)
+
+        try:
+            doc = frappe.get_doc(dt, dn)
+        except frappe.DoesNotExistError:
+            return
+
+        fieldname = self.set_property_after_alert
+        df = doc.meta.get_field(fieldname)
         if not df:
             return
+
+        if doc.docstatus.is_submitted() and not df.allow_on_submit:
+            return
+
+        if doc.flags.in_notification_update:
+            return
+
         value = self.property_value
         if df.fieldtype in frappe.model.numeric_fieldtypes:
             value = frappe.utils.cint(value)
-        frappe.db.set_value(dt, dn, self.set_property_after_alert, value)
+
+        try:
+            doc.reload()
+            doc.set(fieldname, value)
+            doc.flags.updater_reference = {
+                "doctype": self.doctype,
+                "docname": self.name,
+                "label": frappe._("via WhatsApp Notification"),
+            }
+            doc.flags.in_notification_update = True
+            doc.save(ignore_permissions=True)
+        except Exception:
+            frappe.log_error(
+                title="DualGateway: set_property_after_alert failed",
+                message=frappe.get_traceback(),
+            )
+        finally:
+            doc.flags.in_notification_update = False
 
     def _save_notification_log(self, meta_data: dict) -> None:
         """Insert a WhatsApp Notification Log record (mirrors upstream finally block)."""
@@ -231,13 +309,3 @@ def _extract_params(data: dict) -> list[str]:
         if component.get("type") == "body":
             return [p.get("text", "") for p in component.get("parameters", [])]
     return []
-
-
-def _extract_button_labels(data: dict) -> list[str]:
-    """Pull button labels from the Meta template component payload."""
-    labels = []
-    for component in (data.get("template") or {}).get("components", []):
-        if component.get("type") == "buttons":
-            for param in component.get("parameters", []):
-                labels.append(param.get("text", "") or param.get("payload", ""))
-    return labels

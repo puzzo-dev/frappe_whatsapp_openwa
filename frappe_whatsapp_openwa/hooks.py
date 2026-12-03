@@ -10,6 +10,14 @@ required_apps = ["frappe_whatsapp"]
 override_doctype_class = {
 	"WhatsApp Message": "frappe_whatsapp_openwa.overrides.whatsapp_message.WhatsAppMessageDualGateway",
 	"WhatsApp Notification": "frappe_whatsapp_openwa.overrides.notification.WhatsAppNotificationDualGateway",
+	"WhatsApp Templates": "frappe_whatsapp_openwa.overrides.whatsapp_templates.WhatsAppTemplatesDualGateway",
+	"Bulk WhatsApp Message":
+		"frappe_whatsapp_openwa.overrides.bulk_whatsapp_message.BulkWhatsAppMessageDualGateway",
+}
+
+# ─── Client scripts ──────────────────────────────────────────────────────
+doctype_js = {
+	"Bulk WhatsApp Message": "public/js/bulk_whatsapp_message.js",
 }
 
 # ─── Override any direct frappe.call() API usage of frappe_whatsapp utils ─
@@ -25,9 +33,22 @@ override_whitelisted_methods = {
 # ─── DocType events ──────────────────────────────────────────────────────
 doc_events = {
 	"WhatsApp Account": {
-		"validate": "frappe_whatsapp_openwa.overrides.send.validate_account",
+		# No "validate" hook here. It used to point at send.validate_account,
+		# which loads the Provider Extension and returns silently when it does
+		# not exist yet — which is every first save, because ensure_extension_doc
+		# only creates it in after_save. The rule it was meant to enforce lives
+		# in WhatsAppAccountProviderExtension.validate, where the document being
+		# validated is the one that holds the setting.
 		"after_save": "frappe_whatsapp_openwa.overrides.send.ensure_extension_doc",
 	},
+}
+
+# ─── Permissions ─────────────────────────────────────────────────────────
+# OpenWA Session carries a company; without this a list query ignored it.
+permission_query_conditions = {
+	"OpenWA Session":
+		"frappe_whatsapp_openwa.utils.session_permissions"
+		".get_openwa_session_permission_query_conditions",
 }
 
 # ─── Scheduled jobs ──────────────────────────────────────────────────────
@@ -70,5 +91,6 @@ extend_bootinfo = "frappe_whatsapp_openwa.utils.boot.get_bootinfo"
 # ─── Uninstall cleanup ─────────────────────────────────────────────────────
 # Roles have no `module` link, so Frappe's module-based uninstall never removes
 # them. Sweep the app-owned role explicitly to avoid orphan residue.
+after_migrate = "frappe_whatsapp_openwa.install.after_migrate"
 before_uninstall = "frappe_whatsapp_openwa.install.before_uninstall"
 
